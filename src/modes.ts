@@ -1,4 +1,5 @@
 import {
+  Sparkles,
   Layers,
   Drill,
   Zap,
@@ -33,6 +34,12 @@ export interface ModeMeta {
 
 /** Single source of truth for every mode — used by the dock and the gallery. */
 export const MODE_META: Record<Mode, ModeMeta> = {
+  discover: {
+    id: 'discover', icon: Sparkles, label: 'Discover', group: 'Explore',
+    blurb: 'Surprise me with a random country',
+    example: 'Tap once, learn something wild',
+    recommended: true,
+  },
   dig: {
     id: 'dig', icon: Drill, label: 'Dig', group: 'Explore',
     blurb: 'Tunnel straight through the planet',
@@ -101,7 +108,7 @@ export const MODE_META: Record<Mode, ModeMeta> = {
 };
 
 export const MODE_GROUPS: { label: ModeGroup; modes: Mode[] }[] = [
-  { label: 'Explore', modes: ['dig', 'blast', 'truesize', 'flight'] },
+  { label: 'Explore', modes: ['discover', 'dig', 'blast', 'truesize', 'flight'] },
   { label: 'Data', modes: ['compare', 'timeline', 'population', 'climatetwin', 'visa'] },
   { label: 'Sky', modes: ['daynight', 'wonders', 'space'] },
 ];

@@ -1,8 +1,9 @@
-import { Fragment, useEffect, useState, useCallback } from 'react';
-import { motion, AnimatePresence, useSpring, type Variants } from 'framer-motion';
+import { Fragment, useEffect, useRef, useState, useCallback } from 'react';
+import { motion, AnimatePresence, useIsPresent, useReducedMotion, useSpring, type Variants } from 'framer-motion';
 import { ArrowUpRight, Moon, Sun } from 'lucide-react';
 import Logo from './Logo';
 import { useTheme } from '../theme';
+import { useFocusTrap } from '../lib/useFocusTrap';
 
 interface LandingProps {
   ready: boolean;
@@ -41,11 +42,22 @@ export default function Landing({ ready, onStart }: Readonly<LandingProps>) {
   const { theme, toggle } = useTheme();
   const [phrase, setPhrase] = useState(0);
   const handleStart = useCallback(() => onStart(), [onStart]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const reduceMotion = useReducedMotion();
+  const isPresent = useIsPresent();
 
-  // magnetic CTA
+  // Honour the dialog semantics this screen advertises (role="dialog"
+  // aria-modal): once the reveal is ready, move focus to the primary action,
+  // trap Tab inside, and restore focus on exit. Previously this was voided, so
+  // aria-modal was a lie — focus sat on <body> and Tab escaped behind the intro.
+  useFocusTrap(rootRef, ready, undefined, '.landing-enter');
+
+  // magnetic CTA — motion values set from pointer position aren't governed by
+  // MotionConfig, so opt out explicitly when the user asks for less movement
   const mx = useSpring(0, { stiffness: 220, damping: 18, mass: 0.4 });
   const my = useSpring(0, { stiffness: 220, damping: 18, mass: 0.4 });
   const onCtaMove = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (reduceMotion) return;
     const r = e.currentTarget.getBoundingClientRect();
     mx.set((e.clientX - (r.left + r.width / 2)) * 0.4);
     my.set((e.clientY - (r.top + r.height / 2)) * 0.5);
@@ -60,26 +72,32 @@ export default function Landing({ ready, onStart }: Readonly<LandingProps>) {
     return () => clearInterval(id);
   }, []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        handleStart();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [handleStart]);
+  // Enter anywhere on the landing starts the app — but never when the user is
+  // operating a control (Enter/Space are that control's own activation keys).
+  // A global Space handler here previously toggled the theme *and* dismissed
+  // the landing in a single keypress.
+  const onRootKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Enter') return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, a, input, select, textarea')) return;
+    e.preventDefault();
+    handleStart();
+  };
 
   return (
     <motion.div
+      ref={rootRef}
       className="landing"
+      data-present={String(isPresent)}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0, transition: { duration: 1, ease: EASE } }}
       transition={{ duration: 0.8 }}
       role="dialog"
+      aria-modal="true"
       aria-label="Welcome to Orbis"
+      tabIndex={-1}
+      onKeyDown={onRootKeyDown}
     >
       <div className="landing-atmosphere" aria-hidden="true" />
       <div className="landing-scrim" aria-hidden="true" />
@@ -144,7 +162,7 @@ export default function Landing({ ready, onStart }: Readonly<LandingProps>) {
             ))}
           </motion.h1>
 
-          <motion.div className="landing-sub" variants={rise} aria-live="polite">
+          <motion.div className="landing-sub" variants={rise} aria-hidden="true">
             <AnimatePresence mode="wait">
               <motion.span
                 key={phrase}

@@ -1,7 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence, useDragControls, useMotionValue, animate, type PanInfo } from 'framer-motion';
+import { Sparkles, RotateCw } from 'lucide-react';
+import type { PlaceState } from '../App';
+import { useAsync } from '../lib/useAsync';
 import { useMediaQuery } from '../lib/useMediaQuery';
-import type { Mode, LatLng, BlastType, ShrinkState, City, Wonder, ISSPosition, WeatherInfo, FlightMode } from '../types';
+import type { Mode, LatLng, BlastType, ShrinkState, City, Wonder, ISSPosition, WeatherInfo, FlightMode, CountryFact } from '../types';
+import { generateSurprise } from '../lib/discover';
 import {
   getLocationLabel,
   getAntipode,
@@ -38,13 +42,25 @@ import {
   DENSITY_BINS,
   COUNTRY_FACTS,
   densityColor,
+  haversine,
+  reverseGeocode,
   type PlaceInfo,
 } from '../data';
+import {
+  digProgress,
+  radialDepthKm,
+  layerFill,
+  prefersReducedMotion,
+  EARTH_LAYERS,
+  EARTH_DIAMETER_KM,
+  type EarthLayer,
+} from '../lib/dig';
 
 interface InfoPanelProps {
   mode: Mode;
   point: LatLng | null;
-  place: PlaceInfo | null;
+  place: PlaceState;
+  onRetryPlace: () => void;
   blastType: BlastType;
   onBlastTypeChange: (b: BlastType) => void;
   blastTypes: BlastType[];
@@ -66,7 +82,10 @@ interface InfoPanelProps {
   onRouteChange: (slot: 'from' | 'to', name: string) => void;
   wonder: Wonder | null;
   onWonderSelect: (w: Wonder) => void;
+  discoverCountry: CountryFact | null;
+  onDiscover: () => void;
   iss: ISSPosition | null;
+  issError: boolean;
 }
 
 const CRUISE_KMH = 900;
@@ -153,8 +172,6 @@ export default function InfoPanel(props: Readonly<InfoPanelProps>) {
     else setSnap(best);
   };
 
-  const contentKey = `${mode}-${props.passportCode}-${props.shrinkStage}-${props.flightMode}-${props.compareCodes.join('')}-${props.timelineCode}-${props.route.from.name}${props.route.to.name}-${props.wonder?.id ?? ''}`;
-
   const className = `info-panel glass${isPhone ? ` sheet ${snap}` : ''}`;
 
   const entrance = isPhone
@@ -190,10 +207,15 @@ export default function InfoPanel(props: Readonly<InfoPanelProps>) {
       >
         <span className="panel-handle-bar" />
       </button>
-      {point && <LocationHeader point={point} place={props.place} />}
+      {point && <LocationHeader point={point} place={props.place} onRetry={props.onRetryPlace} />}
+      {/* Swap-animate only when the MODE changes. Keying on the per-mode selector
+          state (passport, compared countries, timeline metric, route, wonder)
+          remounted the entire body on every dropdown/segment change — which stole
+          focus from the control the user had just operated and reset in-body state
+          (e.g. the Timeline metric tab). Those changes now re-render in place. */}
       <AnimatePresence mode="wait">
         <motion.div
-          key={contentKey}
+          key={mode}
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -8 }}
@@ -208,8 +230,10 @@ export default function InfoPanel(props: Readonly<InfoPanelProps>) {
 
 function PanelBody(props: Readonly<InfoPanelProps>) {
   switch (props.mode) {
+    case 'discover':
+      return <DiscoverBody country={props.discoverCountry} onDiscover={props.onDiscover} />;
     case 'dig':
-      return <DigBody point={props.point} place={props.place} />;
+      return <DigBody point={props.point} />;
     case 'blast':
       return (
         <BlastBody
@@ -260,34 +284,30 @@ function PanelBody(props: Readonly<InfoPanelProps>) {
     case 'wonders':
       return <WondersBody wonder={props.wonder} onSelect={props.onWonderSelect} />;
     case 'space':
-      return <SpaceBody iss={props.iss} />;
+      return <SpaceBody iss={props.iss} issError={props.issError} />;
   }
 }
 
 // ── Shared bits ───────────────────────────────────────────────
-function LocationHeader({ point, place }: Readonly<{ point: LatLng; place: PlaceInfo | null }>) {
+function LocationHeader({
+  point,
+  place,
+  onRetry,
+}: Readonly<{ point: LatLng; place: PlaceState; onRetry: () => void }>) {
   const now = useNow(1000);
   const city = getNearestCity(point.lat, point.lng);
-  const [weather, setWeather] = useState<WeatherInfo | null>(null);
-  const [loadingWeather, setLoadingWeather] = useState(true);
+  const weather = useAsync<WeatherInfo | null>(
+    signal => fetchWeather(point.lat, point.lng, signal),
+    [point.lat, point.lng],
+  );
 
-  useEffect(() => {
-    let active = true;
-    setLoadingWeather(true);
-    fetchWeather(point.lat, point.lng).then(w => {
-      if (active) {
-        setWeather(w);
-        setLoadingWeather(false);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [point.lat, point.lng]);
+  const coords = getLocationLabel(point.lat, point.lng);
+  // Prefer the precise reverse-geocoded place; fall back to coordinates (never
+  // to a far "nearest city", which is what mislabeled NE India). If the lookup
+  // failed we say so rather than pretending the coordinates are the whole story.
+  let placeLabel = coords;
+  if (place.status === 'ok' && place.place) placeLabel = place.place.label;
 
-  // Prefer the precise reverse-geocoded place; fall back to coordinates
-  // (never to a far "nearest city", which is what mislabeled NE India).
-  const placeLabel = place?.label ?? getLocationLabel(point.lat, point.lng);
   const offset = city?.utcOffset ?? estimateUtcOffset(point.lng);
   const localTime = city
     ? now.toLocaleTimeString('en-US', { timeZone: city.timezone, hour: '2-digit', minute: '2-digit', second: '2-digit' })
@@ -302,19 +322,34 @@ function LocationHeader({ point, place }: Readonly<{ point: LatLng; place: Place
   return (
     <div className="location-chip">
       <div style={{ flex: 1, minWidth: 0 }}>
-        <p className="panel-title" style={{ fontSize: 15 }}>{placeLabel}</p>
+        {/* Announce the new location when the selection changes */}
+        <p className="panel-title" style={{ fontSize: 15 }} aria-live="polite">
+          {place.status === 'loading' ? <Skeleton w="70%" h={16} /> : placeLabel}
+        </p>
+        {/* A failed name lookup must not masquerade as certainty: keep the raw
+            coordinates as a fallback label, but say the name didn't load and
+            offer a retry (the retry the parent already wires up but was unused). */}
+        {place.status === 'error' && (
+          <button type="button" className="inline-retry" onClick={onRetry} style={{ marginTop: 4 }}>
+            Couldn’t load place name · Retry
+          </button>
+        )}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 12px', marginTop: 6 }}>
           <span className="stat-value" style={{ fontSize: 13 }}>{localTime}</span>
           <span className="stat-label" style={{ fontSize: 13 }}>
             {day ? '☀ Day' : '🌙 Night'}
           </span>
-          {loadingWeather ? (
-            <span className="stat-label" style={{ fontSize: 13 }}>…</span>
-          ) : weather ? (
+          {weather.status === 'loading' && <Skeleton w={104} h={13} />}
+          {weather.status === 'ok' && weather.data && (
             <span className="stat-label" style={{ fontSize: 13 }}>
-              {weather.emoji} {Math.round(weather.tempC)}°C · {weather.label}
+              {weather.data.emoji} {Math.round(weather.data.tempC)}°C · {weather.data.label}
             </span>
-          ) : null}
+          )}
+          {weather.status === 'error' && (
+            <button type="button" className="inline-retry" onClick={weather.retry}>
+              Weather unavailable · retry
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -355,20 +390,310 @@ function Placeholder({ text }: Readonly<{ text: string }>) {
   );
 }
 
+/** "Click" is wrong on the device most people will hold this in. */
+const pickVerb = (): string =>
+  globalThis.matchMedia?.('(hover: none)').matches ? 'Tap' : 'Click';
+
+/** A block sized like the content it stands in for, so nothing jumps on arrival. */
+function Skeleton({ w = '100%', h = 13, mt = 0 }: Readonly<{ w?: string | number; h?: number; mt?: number }>) {
+  return <span className="skeleton" style={{ width: w, height: h, marginTop: mt }} aria-hidden="true" />;
+}
+
+/** Failure is a state, not a shrug. Say what broke and offer a way out. */
+function ErrorNote({ text, onRetry }: Readonly<{ text: string; onRetry?: () => void }>) {
+  return (
+    <div className="err-note" role="status">
+      <p>{text}</p>
+      {onRetry && (
+        <button type="button" className="err-retry" onClick={onRetry}>
+          <RotateCw size={12} strokeWidth={2.4} aria-hidden="true" /> Try again
+        </button>
+      )}
+    </div>
+  );
+}
+
+
+// ── Discover ──────────────────────────────────────────────────
+function DiscoverBody({ country, onDiscover }: Readonly<{ country: CountryFact | null; onDiscover: () => void }>) {
+  // Recompute the surprise only when the country changes — stable across
+  // the panel's other re-renders (clocks, drags, resize).
+  const surprise = useMemo(() => (country ? generateSurprise(country) : null), [country]);
+
+  return (
+    <>
+      <Title sub="Tap for a random country and a surprising fact">Discover</Title>
+
+      <AnimatePresence mode="wait">
+        {country && surprise ? (
+          <motion.div
+            key={country.code}
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+              <motion.span
+                initial={{ scale: 0.4, rotate: -12 }}
+                animate={{ scale: 1, rotate: 0 }}
+                transition={{ type: 'spring', stiffness: 380, damping: 18 }}
+                style={{ fontSize: 30, lineHeight: 1 }}
+              >
+                {country.flag}
+              </motion.span>
+              <div style={{ minWidth: 0 }}>
+                <p style={{ fontSize: 17, fontWeight: 650, color: 'var(--text-strong)', letterSpacing: '-0.02em' }}>
+                  {country.name}
+                </p>
+                <p className="panel-sub" style={{ marginTop: 0 }}>{country.capital}</p>
+              </div>
+            </div>
+
+            <div className="discover-card" style={{ ['--sx' as string]: surprise.accent }}>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <span style={{ fontSize: 22, lineHeight: 1.1 }}>{surprise.emoji}</span>
+                <p style={{ fontSize: 14.5, fontWeight: 600, color: 'var(--text-strong)', lineHeight: 1.4, letterSpacing: '-0.01em' }}>
+                  {surprise.headline}
+                </p>
+              </div>
+              <p style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.55, marginTop: 8 }}>{surprise.detail}</p>
+              <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {surprise.stats.map((s, i) => (
+                  <motion.div
+                    key={s.label}
+                    className="discover-stat"
+                    initial={{ opacity: 0, x: -6 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={{ duration: 0.3, delay: 0.15 + i * 0.07, ease: [0.16, 1, 0.3, 1] }}
+                  >
+                    <span className="stat-label">{s.label}</span>
+                    <span className="stat-value">{s.value}</span>
+                  </motion.div>
+                ))}
+              </div>
+            </div>
+
+            <button onClick={onDiscover} className="btn-gradient discover-btn" style={{ width: '100%', marginTop: 14 }}>
+              <Sparkles size={15} strokeWidth={2.2} /> Surprise me again
+            </button>
+            <Source>Population, area, GDP &amp; connectivity: 2023–24 estimates (World Bank, UN)</Source>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="empty"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            style={{ textAlign: 'center', padding: '10px 4px 4px' }}
+          >
+            <motion.div
+              className="discover-orb"
+              animate={{ scale: [1, 1.06, 1] }}
+              transition={{ duration: 2.4, repeat: Infinity, ease: 'easeInOut' }}
+              aria-hidden="true"
+            >
+              <Sparkles size={26} strokeWidth={1.8} />
+            </motion.div>
+            <p style={{ fontSize: 13, color: 'var(--muted)', lineHeight: 1.6, margin: '14px 0 16px' }}>
+              Not sure where to start? Let the globe pick for you — every tap flies you somewhere new with a fact you won't expect.
+            </p>
+            <button onClick={onDiscover} className="btn-gradient discover-btn" style={{ width: '100%' }}>
+              <Sparkles size={16} strokeWidth={2.2} /> Surprise me
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </>
+  );
+}
+
 // ── Existing 5 modes ──────────────────────────────────────────
-function DigBody({ point, place }: Readonly<{ point: LatLng | null; place: PlaceInfo | null }>) {
-  if (!point) return <><Title sub="Tunnel straight through the planet">Dig</Title><Placeholder text="Click the globe to explore" /></>;
+function DigBody({ point }: Readonly<{ point: LatLng | null }>) {
+  if (!point) {
+    return (
+      <>
+        <Title sub="Tunnel straight through the planet">Dig</Title>
+        <Placeholder text={`${pickVerb()} anywhere on the globe, or press ⌘K to search for a place`} />
+      </>
+    );
+  }
+  // Keyed per selection so each dig replays the journey from the surface down.
+  return <DigJourney key={`${point.lat},${point.lng}`} point={point} />;
+}
+
+function DigJourney({ point }: Readonly<{ point: LatLng }>) {
   const antipode = getAntipode(point.lat, point.lng);
-  const end = getNearestCity(antipode.lat, antipode.lng);
-  const clicked = place?.label ?? getLocationLabel(point.lat, point.lng);
+
+  // Depth gauge shares DIG_MS + easing with the globe's beam animation, so
+  // the counter and the drill stay in lockstep without lifting state.
+  const [progress, setProgress] = useState(() => (prefersReducedMotion() ? 1 : 0));
+  useEffect(() => {
+    if (prefersReducedMotion()) return;
+    let raf = 0;
+    const t0 = performance.now();
+    const tick = (now: number) => {
+      const p = digProgress(now - t0);
+      setProgress(p);
+      if (p < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  // Name the exit for real (ocean → null), instead of a possibly-distant city.
+  // `null` means the service answered "nothing here"; an error means we never
+  // reached it — reporting the latter as "Open ocean" was a confident lie.
+  const exit = useAsync<PlaceInfo | null>(
+    signal => reverseGeocode(antipode.lat, antipode.lng, signal),
+    [antipode.lat, antipode.lng],
+  );
+
+  const done = progress >= 1;
+  const travelled = progress * EARTH_DIAMETER_KM;
+  const depth = radialDepthKm(travelled);
+  const layer = EARTH_LAYERS.find(l => depth < l.toKm) ?? EARTH_LAYERS[EARTH_LAYERS.length - 1];
+
+  const nearest = getNearestCity(antipode.lat, antipode.lng, Number.POSITIVE_INFINITY);
+  const nearestKm = nearest ? haversine(antipode.lat, antipode.lng, nearest.lat, nearest.lng) : null;
+
   return (
     <>
       <Title sub="Tunnel straight through the planet">Dig</Title>
-      <Row label="You clicked" value={clicked} />
-      <Row label="Comes out at" value={end?.name ?? getLocationLabel(antipode.lat, antipode.lng)} />
-      {end && <Row label="Country" value={end.country} />}
-      <Row label="Through Earth" value="12,742 km" />
+
+      <div style={{ marginBottom: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
+          <span
+            style={{
+              fontFamily: 'var(--font-mono)',
+              fontSize: 26,
+              fontWeight: 600,
+              color: 'var(--text-strong)',
+              fontVariantNumeric: 'tabular-nums',
+              letterSpacing: '-0.02em',
+            }}
+          >
+            {Math.round(travelled).toLocaleString('en-US')}
+          </span>
+          <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+            / {EARTH_DIAMETER_KM.toLocaleString('en-US')} km
+          </span>
+        </div>
+        <p style={{ fontSize: 12, marginTop: 2, color: done ? 'var(--accent)' : 'var(--muted)' }}>
+          {done
+            ? 'Breakthrough — you surfaced on the far side'
+            : `Boring through the ${layer.name.toLowerCase()} · ${Math.round(depth).toLocaleString('en-US')} km deep`}
+        </p>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
+        {EARTH_LAYERS.map(l => (
+          <LayerRow key={l.name} layer={l} travelledKm={travelled} />
+        ))}
+      </div>
+
+      {done && (
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
+        >
+          {exit.status === 'loading' && (
+            <div className="stat-row">
+              <span className="stat-label">Comes out at</span>
+              <Skeleton w={120} h={13} />
+            </div>
+          )}
+          {exit.status === 'ok' && (
+            <>
+              <Row label="Comes out at" value={exit.data?.label ?? 'Open ocean'} />
+              {!exit.data && <Row label="Coordinates" value={getLocationLabel(antipode.lat, antipode.lng)} />}
+            </>
+          )}
+          {exit.status === 'error' && (
+            <ErrorNote
+              text="Couldn’t look up what’s on the far side — you’re offline or the place service is down."
+              onRetry={exit.retry}
+            />
+          )}
+          {nearest && nearestKm !== null && (
+            <Row
+              label="Nearest city"
+              value={`${nearest.name} · ${Math.round(nearestKm).toLocaleString('en-US')} km`}
+            />
+          )}
+          <Row label="Free-fall time" value="≈ 38 min" />
+          <p
+            style={{
+              fontSize: 12,
+              lineHeight: 1.6,
+              color: 'var(--muted)',
+              marginTop: 12,
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--surface-input)',
+            }}
+          >
+            Jump in and gravity does the rest: you'd pass the core at ~29,000 km/h and surface on
+            the far side about 38 minutes later — assuming a frictionless tunnel and a heat shield
+            rated for 5,400°C, roughly the surface of the Sun.
+          </p>
+        </motion.div>
+      )}
     </>
+  );
+}
+
+function LayerRow({ layer, travelledKm }: Readonly<{ layer: EarthLayer; travelledKm: number }>) {
+  const fill = layerFill(layer, travelledKm);
+  const state = fill >= 1 ? 'done' : fill > 0 ? 'active' : 'pending';
+  return (
+    <div style={{ opacity: state === 'pending' ? 0.45 : 1, transition: 'opacity 0.3s' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span
+          style={{
+            width: 8,
+            height: 8,
+            borderRadius: 999,
+            background: layer.color,
+            boxShadow: state === 'active' ? `0 0 8px ${layer.color}` : 'none',
+            flexShrink: 0,
+          }}
+        />
+        <span
+          style={{
+            fontSize: 13,
+            color: state === 'pending' ? 'var(--muted)' : 'var(--text-strong)',
+            fontWeight: state === 'active' ? 600 : 400,
+          }}
+        >
+          {layer.name}
+        </span>
+        <span
+          style={{
+            marginLeft: 'auto',
+            fontFamily: 'var(--font-mono)',
+            fontSize: 11,
+            color: 'var(--muted)',
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
+          {layer.fromKm.toLocaleString('en-US')}–{layer.toKm.toLocaleString('en-US')} km
+        </span>
+      </div>
+      <div
+        style={{
+          height: 3,
+          borderRadius: 999,
+          background: 'var(--surface-input)',
+          overflow: 'hidden',
+          margin: '5px 0 3px 16px',
+        }}
+      >
+        <div style={{ height: '100%', width: `${fill * 100}%`, borderRadius: 999, background: layer.color }} />
+      </div>
+      <p style={{ fontSize: 11, color: 'var(--muted)', margin: '0 0 0 16px', lineHeight: 1.5 }}>{layer.blurb}</p>
+    </div>
   );
 }
 
@@ -395,6 +720,8 @@ function BlastBody({
           return (
             <button
               key={bt.id}
+              type="button"
+              aria-pressed={active}
               onClick={() => onBlastTypeChange(bt)}
               style={{
                 padding: '8px 12px',
@@ -439,7 +766,7 @@ function BlastBody({
           ))}
         </>
       ) : (
-        <Placeholder text="Click the globe to detonate" />
+        <Placeholder text={`${pickVerb()} the globe to choose an impact site`} />
       )}
     </>
   );
@@ -452,12 +779,17 @@ function formatEnergy(mt: number): string {
   return `${fmt(mt)} Mt`;
 }
 
-function CmpRow({ name, ratio }: Readonly<{ name: string; ratio: number }>) {
+function CmpRow({ name, ratio, index = 0 }: Readonly<{ name: string; ratio: number; index?: number }>) {
   const bigger = ratio > 1;
   const pct = Math.min(ratio, 1) * 100;
   const txt = ratio >= 10 || ratio < 0.1 ? ratio.toFixed(1) : ratio.toFixed(2);
   return (
-    <div style={{ padding: '7px 0', borderBottom: '1px dotted var(--dotline)' }}>
+    <motion.div
+      className="cmp-row"
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.3, delay: index * 0.05, ease: [0.16, 1, 0.3, 1] }}
+    >
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '5px' }}>
         <span className="stat-label">{name}</span>
         <span className="stat-value">
@@ -465,16 +797,18 @@ function CmpRow({ name, ratio }: Readonly<{ name: string; ratio: number }>) {
         </span>
       </div>
       <div style={{ height: 4, borderRadius: 999, background: 'var(--surface-input)', overflow: 'hidden' }}>
-        <div
+        <motion.div
+          initial={{ width: 0 }}
+          animate={{ width: `${pct}%` }}
+          transition={{ duration: 0.5, delay: 0.1 + index * 0.05, ease: [0.16, 1, 0.3, 1] }}
           style={{
             height: '100%',
-            width: `${pct}%`,
             borderRadius: 999,
             background: bigger ? 'var(--accent-2)' : 'var(--accent)',
           }}
         />
       </div>
-    </div>
+    </motion.div>
   );
 }
 
@@ -507,7 +841,7 @@ function DayNightBody({ point }: Readonly<{ point: LatLng | null }>) {
         </>
       ) : (
         <p className="panel-sub" style={{ marginTop: '10px' }}>
-          Click anywhere to see if it's day or night there.
+          {pickVerb()} anywhere to see if it's day or night there.
         </p>
       )}
     </>
@@ -650,6 +984,8 @@ function FlightReachBody({
           step={1}
           value={flightHours}
           onChange={e => onFlightHoursChange(Number(e.target.value))}
+          aria-label="Flight time in hours"
+          aria-valuetext={`${flightHours} hours`}
         />
       </div>
       {point ? (
@@ -667,7 +1003,7 @@ function FlightReachBody({
           )}
         </>
       ) : (
-        <Placeholder text="Click the globe to set your origin" />
+        <Placeholder text={`${pickVerb()} the globe to set your origin`} />
       )}
     </>
   );
@@ -704,6 +1040,8 @@ function ClimateTwinBody({ point }: Readonly<{ point: LatLng | null }>) {
 }
 
 // ── True Size — inspect a country, then drop it on another ────
+const TS_EASE = [0.16, 1, 0.3, 1] as const;
+
 function TrueSizeBody({
   shrink,
   stage,
@@ -716,68 +1054,178 @@ function TrueSizeBody({
   onReset: () => void;
 }>) {
   const { source, target } = shrink;
+  const step = !source ? 1 : !target ? 2 : 3;
 
   if (!source) {
     return (
       <>
         <Title sub="Real size vs the Mercator lie">True Size</Title>
-        <Placeholder text="Click a country to reveal its true size" />
+        <StageSteps step={step} />
+        <Placeholder text={`${pickVerb()} a country to reveal its true size`} />
       </>
     );
   }
 
   const areaInflate = source.lat != null ? mercatorAreaFactor(source.lat) : null;
   const landPct = (source.areaKm2 / EARTH_LAND_AREA) * 100;
-  const comparisons = getScaleComparisons(source.areaKm2);
-  const ratio = target ? source.areaKm2 / target.areaKm2 : null;
+  const landPctText = landPct < 0.1 ? landPct.toFixed(2) : landPct.toFixed(1);
+  // never suggest the selected country itself as its own comparison
+  const comparisons = getScaleComparisons(source.areaKm2, 4, source.name);
+  const ratio = target && target.areaKm2 > 0 ? source.areaKm2 / target.areaKm2 : null;
+  const ratioText = ratio == null ? null : ratio >= 10 || ratio < 0.1 ? ratio.toFixed(1) : ratio.toFixed(2);
 
   return (
     <>
-      <Title sub="Real size vs the Mercator lie">{source.name}</Title>
-      <Row label="True area" value={`${fmt(source.areaKm2)} km²`} />
-      <Row label="Share of land" value={`${landPct < 0.1 ? landPct.toFixed(2) : landPct.toFixed(1)}%`} />
-      {areaInflate != null && (
-        <Row label="On flat maps" value={<span style={{ color: 'var(--accent-2)' }}>{areaInflate.toFixed(1)}× bigger</span>} />
+      <Title sub="Real size vs the Mercator lie">True Size</Title>
+      <StageSteps step={step} />
+
+      <motion.div
+        key={source.name}
+        className="ts-card"
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.35, ease: TS_EASE }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
+          <span style={{ fontSize: 15, fontWeight: 650, color: 'var(--text-strong)', letterSpacing: '-0.02em' }}>
+            {source.name}
+          </span>
+          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 13, color: 'var(--accent)' }}>
+            {fmtArea(source.areaKm2)}
+          </span>
+        </div>
+        <div style={{ marginTop: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+            <span className="t-label">Share of Earth's land</span>
+            <span className="stat-value">{landPctText}%</span>
+          </div>
+          <div style={{ height: 3, borderRadius: 999, background: 'var(--surface-input)', overflow: 'hidden' }}>
+            <motion.div
+              initial={{ width: 0 }}
+              animate={{ width: `${Math.max(Math.min(landPct, 100), 1.5)}%` }}
+              transition={{ duration: 0.6, ease: TS_EASE }}
+              style={{ height: '100%', borderRadius: 999, background: 'linear-gradient(90deg, var(--accent), var(--accent-2))' }}
+            />
+          </div>
+        </div>
+        {areaInflate != null && areaInflate >= 1.15 && (
+          <p
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              marginTop: 10,
+              padding: '5px 10px',
+              borderRadius: 999,
+              background: 'var(--accent-soft)',
+              color: 'var(--accent)',
+              fontSize: 11.5,
+              fontWeight: 600,
+            }}
+          >
+            Mercator shows it {areaInflate.toFixed(1)}× too big
+          </p>
+        )}
+      </motion.div>
+
+      {!target && (
+        <div style={{ marginTop: 14 }}>
+          <p className="t-label" style={{ marginBottom: 4 }}>Compared to</p>
+          {comparisons.map((c, i) => (
+            <CmpRow key={c.name} name={c.name} ratio={c.ratio} index={i} />
+          ))}
+        </div>
       )}
 
-      {!target && stage === 'source' && (
-        <>
-          <p className="t-label" style={{ marginTop: '12px', marginBottom: '4px' }}>Compared to</p>
-          {comparisons.map(c => (
-            <CmpRow key={c.name} name={c.name} ratio={c.ratio} />
-          ))}
-          <button onClick={onAdvance} className="btn-ghost" style={{ marginTop: '14px' }}>
+      {!target &&
+        (stage === 'target' ? (
+          <p className="panel-sub" style={{ marginTop: 14, color: 'var(--accent)' }}>
+            Now choose where you want to drop {source.name}.
+          </p>
+        ) : (
+          <button onClick={onAdvance} className="btn-ghost" style={{ width: '100%', marginTop: 14 }}>
             Drop it on another country →
           </button>
-        </>
-      )}
-
-      {!target && stage === 'target' && (
-        <p className="panel-sub" style={{ marginTop: '12px', color: 'var(--accent)' }}>
-          Now click where you want to drop {source.name}.
-        </p>
-      )}
+        ))}
 
       {target && (
-        <>
-          <div style={{ height: '1px', background: 'var(--hairline)', margin: '10px 0' }} />
-          <Row label="Dropped on" value={target.name} />
-          <Row label="Their area" value={`${fmt(target.areaKm2)} km²`} />
-          {ratio && (
-            <p className="panel-sub" style={{ marginTop: '12px', color: 'var(--text)' }}>
-              {source.name} is <b>{ratio.toFixed(2)}×</b> the size of {target.name}.
-            </p>
-          )}
-          <button
-            onClick={onReset}
-            className="btn-gradient"
-            style={{ width: '100%', marginTop: '14px', padding: '11px' }}
-          >
-            Reset
+        <motion.div
+          key={target.name}
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4, ease: TS_EASE }}
+        >
+          <div className="ts-card" style={{ marginTop: 14 }}>
+            <p className="t-label" style={{ marginBottom: 8 }}>Head to head</p>
+            <VsBar name={source.name} area={source.areaKm2} max={Math.max(source.areaKm2, target.areaKm2)} color="var(--accent)" />
+            <VsBar name={target.name} area={target.areaKm2} max={Math.max(source.areaKm2, target.areaKm2)} color="var(--accent-2)" />
+            {ratioText ? (
+              <p style={{ marginTop: 10, fontSize: 13.5, color: 'var(--text)', lineHeight: 1.55 }}>
+                <b style={{ color: 'var(--text-strong)' }}>{source.name}</b> is{' '}
+                <b style={{ color: 'var(--accent-2)', fontSize: 15 }}>{ratioText}×</b> the size of{' '}
+                <b style={{ color: 'var(--text-strong)' }}>{target.name}</b>.
+              </p>
+            ) : (
+              <p className="panel-sub" style={{ marginTop: 10 }}>
+                Dropped in open water — the outline shows its true size, free of map distortion.
+              </p>
+            )}
+          </div>
+          <p className="panel-sub" style={{ marginTop: 10, fontSize: 12 }}>
+            {pickVerb()} anywhere else on the globe to move {source.name} again.
+          </p>
+          <button onClick={onReset} className="btn-gradient" style={{ width: '100%', marginTop: 12, padding: '11px' }}>
+            Start over
           </button>
-        </>
+        </motion.div>
       )}
     </>
+  );
+}
+
+function StageSteps({ step }: Readonly<{ step: 1 | 2 | 3 }>) {
+  const labels = ['Select', 'Drop', 'Compare'];
+  return (
+    <div style={{ display: 'flex', gap: 6, marginBottom: 16 }} aria-label={`Step ${step} of 3`}>
+      {labels.map((l, i) => {
+        const active = step === i + 1;
+        const done = step > i + 1;
+        let color = 'var(--muted)';
+        if (active) color = 'var(--accent)';
+        else if (done) color = 'var(--text)';
+        let rail = 'var(--dotline)';
+        if (active) rail = 'var(--accent)';
+        else if (done) rail = 'var(--accent-2)';
+        return (
+          <div
+            key={l}
+            style={{
+              flex: 1,
+              textAlign: 'center',
+              paddingTop: 6,
+              fontSize: 10.5,
+              fontWeight: 600,
+              letterSpacing: '0.08em',
+              textTransform: 'uppercase',
+              color,
+              opacity: active || done ? 1 : 0.55,
+              borderTop: `2px solid ${rail}`,
+              transition: 'color 0.3s, border-color 0.3s, opacity 0.3s',
+            }}
+          >
+            {l}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function VsBar({ name, area, max, color }: Readonly<{ name: string; area: number; max: number; color: string }>) {
+  return (
+    <div style={{ marginBottom: 6 }}>
+      <p style={{ fontSize: 12, color: 'var(--text)', marginBottom: 2 }}>{name}</p>
+      <MetricBar value={area} max={max} color={color} text={fmtArea(area)} />
+    </div>
   );
 }
 
@@ -932,24 +1380,13 @@ function TimelineBody({
   onTimelineChange,
 }: Readonly<{ timelineCode: string; onTimelineChange: (code: string) => void }>) {
   const [indicator, setIndicator] = useState<TimelineIndicator>('population');
-  const [points, setPoints] = useState<{ year: number; value: number }[]>([]);
-  const [loading, setLoading] = useState(true);
   const country = getCountryFact(timelineCode);
 
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    const ind = TIMELINE_INDICATORS[indicator].id;
-    fetchCountryTimeline(timelineCode, ind).then(data => {
-      if (active) {
-        setPoints(data);
-        setLoading(false);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [timelineCode, indicator]);
+  const series = useAsync(
+    signal => fetchCountryTimeline(timelineCode, TIMELINE_INDICATORS[indicator].id, signal),
+    [timelineCode, indicator],
+  );
+  const points = series.data ?? [];
 
   const minVal = points.length ? Math.min(...points.map(p => p.value)) : 0;
   const maxVal = points.length ? Math.max(...points.map(p => p.value)) : 1;
@@ -997,6 +1434,7 @@ function TimelineBody({
             <button
               key={key}
               type="button"
+              aria-pressed={active}
               onClick={() => setIndicator(key)}
               style={{
                 flex: 1,
@@ -1017,13 +1455,34 @@ function TimelineBody({
           );
         })}
       </div>
-      {loading ? (
-        <Placeholder text="Loading timeline…" />
-      ) : points.length === 0 ? (
-        <Placeholder text="No data for this country" />
-      ) : (
+      {series.status === 'loading' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <Skeleton w="100%" h={h} />
+          <Skeleton w="60%" h={13} />
+          <Skeleton w="45%" h={13} />
+        </div>
+      )}
+      {series.status === 'error' && (
+        <ErrorNote
+          text={`Couldn’t reach the World Bank for ${country?.name ?? 'this country'}. Check your connection and try again.`}
+          onRetry={series.retry}
+        />
+      )}
+      {series.status === 'ok' && points.length === 0 && (
+        <Placeholder text={`The World Bank publishes no ${TIMELINE_INDICATORS[indicator].label.toLowerCase()} data for ${country?.name ?? 'this country'}.`} />
+      )}
+      {series.status === 'ok' && points.length > 0 && (
         <>
-          <svg className="timeline-chart" viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-hidden>
+          {/* The chart is decorative; the numbers below carry the same information
+              in text, and the table is the accessible equivalent of the line. */}
+          <svg
+            className="timeline-chart"
+            viewBox={`0 0 ${w} ${h}`}
+            width="100%"
+            height={h}
+            role="img"
+            aria-label={`${TIMELINE_INDICATORS[indicator].label} of ${country?.name ?? timelineCode} from ${first?.year} to ${latest?.year}, ${growth && +growth >= 0 ? 'rising' : 'falling'} from ${first ? fmtTimelineValue(indicator, first.value) : ''} to ${latest ? fmtTimelineValue(indicator, latest.value) : ''}.`}
+          >
             <motion.path
               d={pathD}
               fill="none"
@@ -1157,7 +1616,9 @@ function WondersBody({ wonder, onSelect }: Readonly<{ wonder: Wonder | null; onS
 }
 
 // ── Space View ────────────────────────────────────────────────
-function SpaceBody({ iss }: Readonly<{ iss: ISSPosition | null }>) {
+function SpaceBody({ iss, issError }: Readonly<{ iss: ISSPosition | null; issError: boolean }>) {
+  // A stale position shown as "live" is worse than admitting the tracker is down.
+  const stale = issError && iss !== null;
   return (
     <>
       <Title sub="Earth from orbit — Moon & ISS">Space View</Title>
@@ -1165,17 +1626,30 @@ function SpaceBody({ iss }: Readonly<{ iss: ISSPosition | null }>) {
         The camera pulls back past the atmosphere to reveal the Moon's orbit and the
         live position of the International Space Station.
       </p>
-      {iss ? (
+      {issError && !iss && (
+        <ErrorNote text="Can’t reach the ISS tracker right now. The Moon and orbit are still there." />
+      )}
+      {!issError && !iss && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <Skeleton w="45%" h={12} />
+          <Skeleton w="100%" h={13} />
+          <Skeleton w="100%" h={13} />
+          <Skeleton w="100%" h={13} />
+        </div>
+      )}
+      {iss && (
         <>
-          <p className="t-label" style={{ marginBottom: 4 }}>🛰 ISS — live</p>
+          <p className="t-label" style={{ marginBottom: 4 }}>
+            🛰 ISS — {stale ? 'last known position' : 'live'}
+          </p>
           <Row label="Latitude" value={`${iss.lat.toFixed(2)}°`} />
           <Row label="Longitude" value={`${iss.lng.toFixed(2)}°`} />
           <Row label="Altitude" value={`${Math.round(iss.altitudeKm)} km`} />
           <Row label="Speed" value={`${Math.round(iss.velocityKmh).toLocaleString()} km/h`} />
+          {stale && <Source>Connection lost — this position is no longer updating.</Source>}
         </>
-      ) : (
-        <Placeholder text="Locating the ISS…" />
       )}
+      <Source>Live position: wheretheiss.at</Source>
     </>
   );
 }

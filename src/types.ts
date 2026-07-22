@@ -1,6 +1,7 @@
 // EarthLens — shared type definitions
 
 export type Mode =
+  | 'discover'
   | 'truesize'
   | 'dig'
   | 'blast'

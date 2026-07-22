@@ -1,9 +1,15 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
 import GlobeGL, { type GlobeInstance } from 'globe.gl';
-import * as turf from '@turf/turf';
+// Import the four functions we use directly; `import * as turf from '@turf/turf'`
+// pulls the entire library (~hundreds of kB) into the globe chunk.
+import { area as turfArea } from '@turf/area';
+import { bbox as turfBbox } from '@turf/bbox';
+import { booleanPointInPolygon as turfPointInPolygon } from '@turf/boolean-point-in-polygon';
+import { centroid as turfCentroid } from '@turf/centroid';
+import { point as turfPoint } from '@turf/helpers';
 import type { Feature, FeatureCollection, Geometry, Polygon, MultiPolygon } from 'geojson';
-import type { Mode, LatLng, BlastType, ShrinkState, City, Wonder, ISSPosition, FlightMode } from '../types';
+import type { Mode, LatLng, BlastType, ShrinkState, City, Wonder, ISSPosition, FlightMode, CountryFact } from '../types';
 import { useTheme } from '../theme';
 import {
   getAntipode,
@@ -26,19 +32,23 @@ import {
 } from '../data';
 import { createNightLightsTexture, NIGHT_LIGHTS_BASE_URL } from '../lib/nightLightsTexture';
 import { createDayNightMaterial, updateDayNightUniforms } from '../lib/dayNightMaterial';
+import { DIG_MS, DIG_BURST_MS, digProgress } from '../lib/dig';
 
 const ACCENT = '#4FACFE';
 const CYAN = '#00F2FE';
 const CRUISE_KMH = 900;
-const GEO_URL =
-  'https://raw.githubusercontent.com/vasturiano/globe.gl/master/example/datasets/ne_110m_admin_0_countries.geojson';
-
-// High-resolution (4K) earth maps — classic, CORS-enabled via raw.githubusercontent
-const TEX = 'https://raw.githubusercontent.com/turban/webgl-earth/master/images';
-const COLOR_URL = `${TEX}/2_no_clouds_4k.jpg`;
-const BUMP_URL = `${TEX}/elev_bump_4k.jpg`;
-const WATER_URL = `${TEX}/water_4k.png`;
-const CLOUDS_URL = 'https://raw.githubusercontent.com/vasturiano/globe.gl/master/example/clouds/clouds.png';
+// Self-hosted, same-origin assets. These were previously hotlinked from
+// raw.githubusercontent.com — which GitHub's terms forbid using as a CDN, is
+// rate-limited and has no SLA. Downscaled to 2K and re-encoded, the four
+// textures went from ~7.9 MB to ~1.2 MB with no perceptible quality loss.
+const GEO_URL = '/data/countries.geojson';
+const TEX = '/textures';
+const COLOR_URL = `${TEX}/earth-color.jpg`;
+const BUMP_URL = `${TEX}/earth-bump.jpg`;
+const WATER_URL = `${TEX}/earth-water.jpg`;
+// Clouds ship as a greyscale alpha mask (luminance = opacity) rather than a
+// 4.9 MB RGBA PNG; the material below reads it through `alphaMap`.
+const CLOUDS_URL = `${TEX}/earth-clouds.jpg`;
 const CLOUDS_ALT = 0.006;
 const CLOUDS_ROTATION = 0.004; // deg / frame
 
@@ -81,10 +91,18 @@ function loadCountries(): Promise<FeatureCollection> {
   if (countriesCache) return Promise.resolve(countriesCache);
   if (!countriesPromise) {
     countriesPromise = fetch(GEO_URL)
-      .then(r => r.json() as Promise<FeatureCollection>)
+      .then(r => {
+        if (!r.ok) throw new Error(`countries: ${r.status}`);
+        return r.json() as Promise<FeatureCollection>;
+      })
       .then(fc => {
         countriesCache = fc;
         return fc;
+      })
+      .catch(err => {
+        // Don't cache the rejection, or every later retry resolves to it.
+        countriesPromise = null;
+        throw err;
       });
   }
   return countriesPromise;
@@ -178,10 +196,14 @@ interface GlobeProps {
   timelineCode: string;
   route: { from: City | null; to: City | null };
   wonder: Wonder | null;
+  discoverCountry: CountryFact | null;
   iss: ISSPosition | null;
   onInteract: () => void;
   onDoubleClick: () => void;
   onReady: () => void;
+  onToast: (msg: string) => void;
+  /** A required asset (texture / country outlines) failed to load. */
+  onAssetError: () => void;
 }
 
 const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
@@ -203,13 +225,20 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     timelineCode,
     route,
     wonder,
+    discoverCountry,
     iss,
     onInteract,
     onDoubleClick,
     onReady,
+    onToast,
+    onAssetError,
   } = props;
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const onAssetErrorRef = useRef(onAssetError);
+  onAssetErrorRef.current = onAssetError;
 
   const { theme } = useTheme();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -282,13 +311,36 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     const whenIdle = (cb: () => void) => idleCall(() => { if (!disposed) cb(); });
 
     // Only the colour map loads on the critical path; relief/oceans/clouds are
-    // deferred so the first paint + fly-in aren't fighting extra 4K decodes.
+    // deferred so the first paint + fly-in aren't fighting extra decodes.
     const globe = new GlobeGL(containerRef.current)
-      .globeImageUrl(COLOR_URL)
       .backgroundColor('rgba(0,0,0,0)')
       .width(globalThis.innerWidth)
       .height(globalThis.innerHeight)
       .showAtmosphere(true);
+
+    // Paint the sphere a deep ocean blue up front. Previously the colour map was
+    // the globe's only appearance, so if it failed to load the planet rendered as
+    // nothing at all — markers and beams floating in empty space.
+    const baseMat = globe.globeMaterial() as THREE.MeshPhongMaterial;
+    baseMat.color = new THREE.Color('#12395c');
+    baseMat.needsUpdate = true;
+
+    new THREE.TextureLoader().load(
+      COLOR_URL,
+      tex => {
+        if (disposed) { tex.dispose(); return; }
+        tex.colorSpace = THREE.SRGBColorSpace;
+        const mat = globe.globeMaterial() as THREE.MeshPhongMaterial;
+        mat.map = tex;
+        mat.color = new THREE.Color('#ffffff'); // let the texture supply the colour
+        mat.needsUpdate = true;
+        dayTexRef.current = tex;
+      },
+      undefined,
+      () => {
+        if (!disposed) onAssetErrorRef.current();
+      },
+    );
 
     const controls = globe.controls();
     controls.autoRotate = true;
@@ -359,7 +411,14 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
             const radius = globe.getGlobeRadius() * (1 + CLOUDS_ALT);
             const clouds = new THREE.Mesh(
               new THREE.SphereGeometry(radius, 96, 96),
-              new THREE.MeshPhongMaterial({ map: tex, transparent: true, opacity: 0.8, depthWrite: false }),
+              // white shell, opacity driven by the greyscale mask
+              new THREE.MeshPhongMaterial({
+                color: 0xffffff,
+                alphaMap: tex,
+                transparent: true,
+                opacity: 0.8,
+                depthWrite: false,
+              }),
             );
             globe.scene().add(clouds);
             cloudsRef.current = clouds;
@@ -487,7 +546,11 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
         setCountries(fc.features);
         onReadyRef.current();
       })
-      .catch(() => onReadyRef.current());
+      .catch(() => {
+        // Without outlines, True Size / Visa / Population have nothing to draw.
+        onAssetErrorRef.current();
+        onReadyRef.current();
+      });
 
     return () => {
       disposed = true;
@@ -527,6 +590,17 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
         globe.scene().remove(spaceGroupRef.current);
         spaceGroupRef.current = null;
       }
+      // Tear down globe.gl itself. Its internal render loop (rAF), the
+      // WebGLRenderer, the <canvas> and the base material's maps (bump + water
+      // specular were never disposed anywhere else) otherwise leak. Browsers
+      // hard-cap live WebGL contexts (~16), so a remount — HMR in dev, or any
+      // future route change — would eventually exhaust them and lose the context.
+      const baseMat = globe.globeMaterial() as THREE.MeshPhongMaterial;
+      baseMat.map?.dispose();
+      baseMat.bumpMap?.dispose();
+      baseMat.specularMap?.dispose();
+      (globe as unknown as { _destructor?: () => void })._destructor?.();
+      globeRef.current = null;
     };
   }, []);
 
@@ -552,7 +626,7 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
   useEffect(() => {
     bboxRef.current = countries.map(f => {
       try {
-        return turf.bbox(f) as [number, number, number, number];
+        return turfBbox(f) as [number, number, number, number];
       } catch {
         return [180, 90, -180, -90]; // degenerate box → never contains a point
       }
@@ -620,7 +694,9 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
       armedRef.current = false; // a fly-to shouldn't trigger the map handoff
       globeRef.current?.pointOfView({ lat, lng, altitude: 0.9 }, 1400);
     },
-  }));
+    // Every method reads refs only, so the handle is stable for the component's
+    // life — build it once instead of recreating four closures each render.
+  }), []);
 
   // ── return from the 2D map → pull the camera back out ───────
   useEffect(() => {
@@ -664,9 +740,11 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     if (!g || isLanding) return;
 
     // Radius/blast fill polygons sit above the globe and block re-clicks inside the area.
+    // True Size does the same: the highlighted source polygon would otherwise swallow
+    // clicks on its own country, so a self-drop could never reach the guard below.
     g.pointerEventsFilter(obj => {
       const t = (obj as { __globeObjType?: string }).__globeObjType;
-      if ((mode === 'flight' || mode === 'blast') && t === 'polygon') return false;
+      if ((mode === 'flight' || mode === 'blast' || mode === 'truesize') && t === 'polygon') return false;
       return true;
     });
 
@@ -706,7 +784,7 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
   }, [mode, shrinkStage, countries, isLanding, onPointClick]);
 
   function findCountryAt(lat: number, lng: number): Feature | null {
-    const pt = turf.point([lng, lat]);
+    const pt = turfPoint([lng, lat]);
     const boxes = bboxRef.current;
     const useBox = boxes.length === countries.length;
     for (let i = 0; i < countries.length; i++) {
@@ -716,7 +794,7 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
         if (lng < b[0] || lng > b[2] || lat < b[1] || lat > b[3]) continue;
       }
       try {
-        if (turf.booleanPointInPolygon(pt, countries[i] as Feature<Polygon | MultiPolygon>)) {
+        if (turfPointInPolygon(pt, countries[i] as Feature<Polygon | MultiPolygon>)) {
           return countries[i];
         }
       } catch {
@@ -727,7 +805,7 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
   }
 
   function areaKm2(f: Feature): number {
-    return turf.area(f) / 1e6;
+    return turfArea(f) / 1e6;
   }
 
   function handleShrinkClick(lat: number, lng: number) {
@@ -737,33 +815,45 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     if (shrinkStage === 'source') {
       const f = findCountryAt(lat, lng);
       if (!f) return;
-      const c = turf.centroid(f).geometry.coordinates as [number, number];
+      const c = turfCentroid(f).geometry.coordinates as [number, number];
       shrinkSource.current = { feature: f, centroid: c };
       setShrinkPolys([{ feat: f, cap: 'rgba(79,172,254,0.35)', side: 'rgba(79,172,254,0.15)', stroke: ACCENT, alt: 0.012 }]);
       onShrinkUpdate({ source: { name: cName(f), areaKm2: areaKm2(f), lat: c[1] }, target: null });
       g.pointOfView({ lat: c[1], lng: c[0], altitude: 1.9 }, 1000);
     } else {
-      const src = shrinkSource.current;
-      if (!src) return;
-      const dLng = lng - src.centroid[0];
-      const dLat = lat - src.centroid[1];
-      const ghostGeom = shiftGeometry(src.feature.geometry, dLng, dLat);
-      const ghost: Feature = { type: 'Feature', properties: {}, geometry: ghostGeom };
-
-      const targetFeat = findCountryAt(lat, lng);
-      const targetName = targetFeat ? cName(targetFeat) : 'open water';
-      const targetArea = targetFeat ? areaKm2(targetFeat) : 0;
-
-      setShrinkPolys([
-        { feat: src.feature, cap: 'rgba(79,172,254,0.18)', side: 'rgba(79,172,254,0.08)', stroke: ACCENT, alt: 0.012 },
-        { feat: ghost, cap: 'rgba(0,242,254,0.25)', side: 'rgba(0,242,254,0.12)', stroke: CYAN, alt: 0.02 },
-      ]);
-      onShrinkUpdate({
-        source: { name: cName(src.feature), areaKm2: areaKm2(src.feature), lat: src.centroid[1] },
-        target: { name: targetName, areaKm2: targetArea },
-      });
-      g.pointOfView({ lat, lng, altitude: 1.9 }, 1000);
+      dropSourceAt(lat, lng, findCountryAt(lat, lng));
     }
+  }
+
+  /** True Size target stage: move the source's ghost to (lat, lng). One ghost
+   *  only — every drop replaces the last, and self-drops are rejected. */
+  function dropSourceAt(lat: number, lng: number, targetFeat: Feature | null) {
+    const g = globeRef.current;
+    const src = shrinkSource.current;
+    if (!g || !src) return;
+
+    if (targetFeat && cName(targetFeat) === cName(src.feature)) {
+      onToastRef.current(`${cName(src.feature)} can't be compared with itself — pick another spot`);
+      return;
+    }
+
+    const dLng = lng - src.centroid[0];
+    const dLat = lat - src.centroid[1];
+    const ghostGeom = shiftGeometry(src.feature.geometry, dLng, dLat);
+    const ghost: Feature = { type: 'Feature', properties: {}, geometry: ghostGeom };
+
+    const targetName = targetFeat ? cName(targetFeat) : 'open water';
+    const targetArea = targetFeat ? areaKm2(targetFeat) : 0;
+
+    setShrinkPolys([
+      { feat: src.feature, cap: 'rgba(79,172,254,0.18)', side: 'rgba(79,172,254,0.08)', stroke: ACCENT, alt: 0.012 },
+      { feat: ghost, cap: 'rgba(0,242,254,0.25)', side: 'rgba(0,242,254,0.12)', stroke: CYAN, alt: 0.02 },
+    ]);
+    onShrinkUpdate({
+      source: { name: cName(src.feature), areaKm2: areaKm2(src.feature), lat: src.centroid[1] },
+      target: { name: targetName, areaKm2: targetArea },
+    });
+    g.pointOfView({ lat, lng, altitude: 1.9 }, 1000);
   }
 
   // ── render layers per mode ──────────────────────────────────
@@ -902,6 +992,27 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
       return;
     }
 
+    // ── DISCOVER: spotlight the surprise country + glowing marker ──
+    if (mode === 'discover') {
+      if (!discoverCountry) return;
+      const f = countries.find(c => iso2(c) === discoverCountry.code);
+      if (f) {
+        setPolys([
+          {
+            feat: f,
+            cap: hexA(ACCENT, 0.34),
+            side: hexA(ACCENT, 0.14),
+            stroke: ACCENT,
+            alt: 0.014,
+            label: tip(`${discoverCountry.flag} ${discoverCountry.name}`, discoverCountry.capital),
+          },
+        ]).polygonsTransitionDuration(600);
+      }
+      setHtml([{ lat: discoverCountry.lat, lng: discoverCountry.lng, color: CYAN, kind: 'impact', label: `${discoverCountry.flag} ${discoverCountry.name}` }]);
+      setRings([{ lat: discoverCountry.lat, lng: discoverCountry.lng, maxR: 6, speed: 2.4, period: 1400, color: ACCENT }]);
+      return;
+    }
+
     // ── TRUE SIZE: driven by click handler state (pick up → drop) ──
     if (mode === 'truesize') {
       setPolys(shrinkPolys).polygonsTransitionDuration(700);
@@ -1012,11 +1123,16 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     // ── DIG ─ through-planet beam is drawn in a dedicated 3D effect ─
     if (mode === 'dig') {
       const anti = getAntipode(lat, lng);
-      setHtml([
-        { lat, lng, color: ACCENT, kind: 'reticle', label: 'Start' },
-        { lat: anti.lat, lng: anti.lng, color: CYAN, kind: 'impact', label: 'Antipode' },
-      ]);
-      return;
+      const entry: HtmlDatum = { lat, lng, color: ACCENT, kind: 'reticle', label: 'Entry' };
+      const exit: HtmlDatum = { lat: anti.lat, lng: anti.lng, color: CYAN, kind: 'impact', label: 'Antipode' };
+      if (prefersReduced()) {
+        setHtml([entry, exit]);
+        return;
+      }
+      // hold the antipode marker back until the drill breaks through
+      setHtml([entry]);
+      const reveal = globalThis.setTimeout(() => setHtml([entry, exit]), DIG_MS);
+      return () => globalThis.clearTimeout(reveal);
     }
 
     // ── BLAST ─ layered damage zones + impact reticle ────────
@@ -1044,7 +1160,7 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
       return;
     }
 
-  }, [mode, flightMode, selectedPoint, blastType, passportCode, flightHours, countries, shrinkPolys, theme, dim, compareCodes, timelineCode, route, wonder]);
+  }, [mode, flightMode, selectedPoint, blastType, passportCode, flightHours, countries, shrinkPolys, theme, dim, compareCodes, timelineCode, route, wonder, discoverCountry]);
 
   // ── DAY / NIGHT: swap globe to day/night shader with live terminator ─
   useEffect(() => {
@@ -1070,17 +1186,21 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     if (clouds) clouds.visible = false;
     controls.autoRotate = false;
 
+    // The subsolar point drifts ~0.004°/sec — imperceptible frame to frame — so
+    // recompute it once a second rather than allocating a Date and recomputing
+    // the sun's position ~60×/s. Only the globe's rotation needs per-frame updates.
+    let subsolar = subsolarPoint(new Date());
+    const sunTimer = globalThis.setInterval(() => { subsolar = subsolarPoint(new Date()); }, 1000);
     const frame = () => {
       const mat = dayNightMatRef.current;
-      if (mat) {
-        updateDayNightUniforms(mat, subsolarPoint(new Date()), g.pointOfView());
-      }
+      if (mat) updateDayNightUniforms(mat, subsolar, g.pointOfView());
       rafId = requestAnimationFrame(frame);
     };
     rafId = requestAnimationFrame(frame);
 
     return () => {
       cancelAnimationFrame(rafId);
+      globalThis.clearInterval(sunTimer);
       controls.autoRotate = prevAutoRotate;
       restore();
       if (clouds) clouds.visible = true;
@@ -1122,7 +1242,16 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     globeRef.current?.pointOfView({ lat: wonder.lat, lng: wonder.lng, altitude: 1.4 }, 1400);
   }, [mode, wonder]);
 
-  // ── DIG: glowing beam straight through the planet to the antipode ─
+  // ── DISCOVER: cinematic swoop to the surprise country ───────
+  useEffect(() => {
+    const g = globeRef.current;
+    if (mode !== 'discover' || !discoverCountry || !g) return;
+    // pause auto-rotate so the swoop lands cleanly, then let it resume
+    pauseRotateThenResume();
+    g.pointOfView({ lat: discoverCountry.lat, lng: discoverCountry.lng, altitude: 1.6 }, 1600);
+  }, [mode, discoverCountry]);
+
+  // ── DIG: drill through the planet — bore, break through, then idle ─
   useEffect(() => {
     const g = globeRef.current;
     if (!g) return;
@@ -1158,59 +1287,136 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
 
     const group = new THREE.Group();
-    // x-ray beam: depthTest off so it reads straight through the globe
-    const mkTube = (radius: number, color: string, opacity: number, order: number) => {
-      const mesh = new THREE.Mesh(
-        new THREE.CylinderGeometry(radius, radius, len, 20, 1, true),
-        new THREE.MeshBasicMaterial({
-          color,
-          transparent: true,
-          opacity,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          depthTest: false,
-        }),
-      );
-      mesh.quaternion.copy(quat);
-      mesh.renderOrder = order; // centred at the globe's origin
-      return mesh;
-    };
-    group.add(mkTube(R * 0.05, CYAN, 0.14, 12), mkTube(R * 0.018, ACCENT, 0.85, 13));
-
-    const pulse = new THREE.Mesh(
-      new THREE.SphereGeometry(R * 0.035, 16, 16),
+    // x-ray materials: depthTest off so everything reads straight through the globe
+    const mkMat = (color: string, opacity: number) =>
       new THREE.MeshBasicMaterial({
-        color: '#ffffff',
+        color,
         transparent: true,
-        opacity: 0.95,
+        opacity,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: false,
-      }),
-    );
-    pulse.renderOrder = 14;
-    pulse.position.copy(start);
-    group.add(pulse);
+      });
+    // beam tubes pivot at the entry point: unit-height geometry shifted so
+    // scale.y stretches them toward the antipode as the drill advances
+    const mkTube = (radius: number, color: string, opacity: number, order: number) => {
+      const geo = new THREE.CylinderGeometry(radius, radius, 1, 20, 1, true);
+      geo.translate(0, 0.5, 0);
+      const mesh = new THREE.Mesh(geo, mkMat(color, opacity));
+      mesh.position.copy(start);
+      mesh.quaternion.copy(quat);
+      mesh.scale.y = 0.001;
+      mesh.renderOrder = order;
+      return mesh;
+    };
+    const glowTube = mkTube(R * 0.05, CYAN, 0.14, 12);
+    const coreTube = mkTube(R * 0.018, ACCENT, 0.85, 13);
+    group.add(glowTube, coreTube);
+
+    // white-hot drill head + soft halo lead the tip of the bore
+    const head = new THREE.Mesh(new THREE.SphereGeometry(R * 0.035, 16, 16), mkMat('#ffffff', 0.95));
+    const halo = new THREE.Mesh(new THREE.SphereGeometry(R * 0.06, 16, 16), mkMat(CYAN, 0.22));
+    head.renderOrder = 14;
+    halo.renderOrder = 14;
+    head.position.copy(start);
+    halo.position.copy(start);
+    group.add(head, halo);
+
+    // breakthrough burst: two rings expanding tangent to the surface at the exit
+    const burstRings = [0, 1].map(i => {
+      const mat = mkMat(i === 0 ? '#ffffff' : CYAN, 0);
+      mat.side = THREE.DoubleSide;
+      const mesh = new THREE.Mesh(new THREE.RingGeometry(0.78, 1, 48), mat);
+      mesh.renderOrder = 15;
+      mesh.position.copy(end);
+      mesh.lookAt(end.clone().multiplyScalar(2));
+      mesh.visible = false;
+      return mesh;
+    });
+    group.add(...burstRings);
 
     g.scene().add(group);
     digGroupRef.current = group;
 
-    if (!prefersReduced()) {
-      let t = 0;
-      const tick = () => {
-        t += 0.011;
-        if (t > 1) t = 0;
-        pulse.position.lerpVectors(start, end, t);
-        (pulse.material as THREE.MeshBasicMaterial).opacity = 0.5 + 0.5 * Math.sin(t * Math.PI);
-        digRaf.current = requestAnimationFrame(tick);
-      };
-      tick();
+    const setBeam = (p: number) => {
+      const y = Math.max(len * p, 0.001);
+      glowTube.scale.y = y;
+      coreTube.scale.y = y;
+    };
+
+    if (prefersReduced()) {
+      setBeam(1);
+      head.visible = false;
+      halo.visible = false;
+      return clear;
     }
+
+    // swing the camera so the bore reads edge-on through the planet's disc —
+    // looking straight down the tunnel you'd never see it cross the planet
+    const pov = g.pointOfView();
+    const pc = g.getCoords(pov.lat, pov.lng, 0) as { x: number; y: number; z: number };
+    const camDir = new THREE.Vector3(pc.x, pc.y, pc.z).normalize();
+    const along = camDir.dot(axis);
+    if (Math.acos(THREE.MathUtils.clamp(Math.abs(along), 0, 1)) < THREE.MathUtils.degToRad(55)) {
+      let side = camDir.clone().addScaledVector(axis, -along);
+      if (side.lengthSq() < 1e-6) side = new THREE.Vector3().crossVectors(axis, new THREE.Vector3(0, 1, 0));
+      if (side.lengthSq() < 1e-6) side = new THREE.Vector3().crossVectors(axis, new THREE.Vector3(1, 0, 0));
+      side.normalize();
+      const swing = THREE.MathUtils.degToRad(68);
+      const target = axis
+        .clone()
+        .multiplyScalar(Math.sign(along || 1) * Math.cos(swing))
+        .addScaledVector(side, Math.sin(swing));
+      const geo = g.toGeoCoords({ x: target.x * R, y: target.y * R, z: target.z * R });
+      g.pointOfView({ lat: geo.lat, lng: geo.lng, altitude: pov.altitude }, 1300);
+    }
+
+    const tmp = new THREE.Vector3();
+    const t0 = performance.now();
+    const tick = (now: number) => {
+      const elapsed = now - t0;
+      if (elapsed < DIG_MS) {
+        // bore phase: beam grows toward the antipode, head flickers at the tip
+        const p = digProgress(elapsed);
+        setBeam(p);
+        tmp.lerpVectors(start, end, p);
+        head.position.copy(tmp);
+        halo.position.copy(tmp);
+        (head.material as THREE.MeshBasicMaterial).opacity = 0.8 + 0.2 * Math.sin(elapsed * 0.045);
+      } else {
+        setBeam(1);
+        const b = (elapsed - DIG_MS) / DIG_BURST_MS;
+        for (const [i, ring] of burstRings.entries()) {
+          const rb = (b - i * 0.18) / (1 - i * 0.18);
+          if (rb >= 0 && rb <= 1) {
+            ring.visible = true;
+            const ease = 1 - (1 - rb) ** 3;
+            ring.scale.setScalar(R * (0.04 + 0.5 * ease));
+            (ring.material as THREE.MeshBasicMaterial).opacity = 0.85 * (1 - rb);
+          } else {
+            ring.visible = false;
+          }
+        }
+        // idle phase: a quiet pulse retraces the finished tunnel
+        const t = ((elapsed - DIG_MS) % 2600) / 2600;
+        tmp.lerpVectors(start, end, t);
+        head.position.copy(tmp);
+        halo.position.copy(tmp);
+        (head.material as THREE.MeshBasicMaterial).opacity = 0.3 + 0.4 * Math.sin(t * Math.PI);
+        (halo.material as THREE.MeshBasicMaterial).opacity = 0.08 + 0.14 * Math.sin(t * Math.PI);
+      }
+      digRaf.current = requestAnimationFrame(tick);
+    };
+    digRaf.current = requestAnimationFrame(tick);
 
     return clear;
   }, [mode, selectedPoint]);
 
-  // ── SPACE: pull camera back, reveal Moon + ISS ──────────────
+  // ── SPACE: pull the camera back and reveal the Moon on ENTRY ──
+  // Kept separate from the ISS-marker effect below so the 1.8s fly-in and the
+  // control changes run once when Space is opened — not on every 5s ISS poll,
+  // which used to yank the camera back to the default view and fight the user's
+  // manual orbit every few seconds.
   useEffect(() => {
     const g = globeRef.current;
     const group = spaceGroupRef.current;
@@ -1226,22 +1432,79 @@ const Globe = forwardRef<GlobeHandle, GlobeProps>(function Globe(props, ref) {
     g.controls().maxDistance = 2000;
     g.controls().autoRotate = false;
     g.pointOfView({ lat: 12, lng: 0, altitude: 6.2 }, 1800);
-
-    const render = () => {
-      const markers: HtmlDatum[] = [];
-      if (iss) markers.push({ lat: iss.lat, lng: iss.lng, color: '#00f2fe', kind: 'impact', label: '🛰 ISS' });
-      g.pointsData([]).ringsData([]).arcsData([]).labelsData([]).polygonsData([]);
-      g.htmlElementsData(markers).htmlElement((d: object) => makeMarker(d as HtmlDatum)).htmlAltitude(0.06);
-    };
-    render();
+    // clear any layer carried over from the previous mode
+    g.pointsData([]).ringsData([]).arcsData([]).labelsData([]).polygonsData([]);
 
     return () => {
       g.controls().maxDistance = 600;
       g.controls().autoRotate = true;
     };
+  }, [mode]);
+
+  // ── SPACE: live ISS marker — updates on each poll WITHOUT moving the camera ──
+  useEffect(() => {
+    const g = globeRef.current;
+    if (!g || mode !== 'space') return;
+    const markers: HtmlDatum[] = [];
+    if (iss) markers.push({ lat: iss.lat, lng: iss.lng, color: '#00f2fe', kind: 'impact', label: '🛰 ISS' });
+    g.htmlElementsData(markers).htmlElement((d: object) => makeMarker(d as HtmlDatum)).htmlAltitude(0.06);
   }, [mode, iss]);
 
-  return <div ref={containerRef} style={{ position: 'fixed', inset: 0, zIndex: 1 }} />;
+  // Keyboard operation of the globe. A <canvas> is inert to the keyboard, so the
+  // click-driven modes (dig, blast, true size, climate, flight) had no non-mouse
+  // path at all. Arrows orbit the camera; Enter selects whatever is centred.
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const g = globeRef.current;
+    if (!g || isLanding) return;
+    const pov = g.pointOfView();
+    const step = e.shiftKey ? 15 : 5;
+
+    const orbit = (dLat: number, dLng: number) => {
+      e.preventDefault();
+      pauseRotateThenResume();
+      g.pointOfView(
+        {
+          lat: Math.max(-85, Math.min(85, (pov.lat ?? 0) + dLat)),
+          lng: (((pov.lng ?? 0) + dLng + 540) % 360) - 180,
+          altitude: pov.altitude,
+        },
+        260,
+      );
+    };
+
+    switch (e.key) {
+      case 'ArrowUp': return orbit(step, 0);
+      case 'ArrowDown': return orbit(-step, 0);
+      case 'ArrowLeft': return orbit(0, -step);
+      case 'ArrowRight': return orbit(0, step);
+      case 'Enter':
+      case ' ': {
+        e.preventDefault();
+        // the point under the camera is the one at the centre of the disc
+        const { lat, lng } = pov;
+        if (typeof lat === 'number' && typeof lng === 'number') {
+          if (mode === 'truesize') handleShrinkClick(lat, lng);
+          else onPointClick(lat, lng);
+        }
+        return;
+      }
+      case '+':
+      case '=': e.preventDefault(); return void g.pointOfView({ altitude: Math.max((pov.altitude ?? 2) * 0.75, HANDOFF_ALT) }, 260);
+      case '-': e.preventDefault(); return void g.pointOfView({ altitude: Math.min((pov.altitude ?? 2) * 1.33, 4) }, 260);
+      default:
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      style={{ position: 'fixed', inset: 0, zIndex: 1 }}
+      tabIndex={isLanding ? -1 : 0}
+      role="application"
+      aria-label="Interactive globe. Arrow keys to rotate, plus and minus to zoom, Enter to select the centred location."
+      onKeyDown={onKeyDown}
+    />
+  );
 });
 
 export default Globe;

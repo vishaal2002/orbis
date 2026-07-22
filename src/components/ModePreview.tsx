@@ -51,6 +51,20 @@ const visaGrid = () => {
 };
 
 const MOTIFS: Record<Mode, React.ReactNode> = {
+  discover: (
+    <>
+      <circle cx={60} cy={36} r={22} fill="none" stroke={A} strokeWidth={2} opacity={0.4} />
+      <g className="mp-twinkle" style={{ transformOrigin: '60px 36px' }}>
+        <path d="M60,22 L63,33 L74,36 L63,39 L60,50 L57,39 L46,36 L57,33 Z" fill={A2} />
+      </g>
+      <g className="mp-twinkle" style={{ transformOrigin: '84px 20px', animationDelay: '0.5s' }}>
+        <path d="M84,14 L86,19 L91,20 L86,21 L84,26 L82,21 L77,20 L82,19 Z" fill={A} />
+      </g>
+      <g className="mp-twinkle" style={{ transformOrigin: '36px 52px', animationDelay: '1s' }}>
+        <path d="M36,47 L37.5,51 L41,52 L37.5,53 L36,57 L34.5,53 L31,52 L34.5,51 Z" fill={A} />
+      </g>
+    </>
+  ),
   dig: (
     <>
       <circle cx={60} cy={36} r={22} fill="none" stroke={A} strokeWidth={2} opacity={0.5} />

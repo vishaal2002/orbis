@@ -1,9 +1,10 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 import { motion, type Variants } from 'framer-motion';
 import { X, Star } from 'lucide-react';
 import type { Mode } from '../types';
-import { MODE_GROUPS, MODE_META } from '../modes';
+import { MODE_GROUPS, MODE_META, MODE_LIST } from '../modes';
 import ModePreview from './ModePreview';
+import { useFocusTrap } from '../lib/useFocusTrap';
 
 interface ModeGalleryProps {
   mode: Mode;
@@ -22,14 +23,13 @@ const card: Variants = {
 };
 
 export default function ModeGallery({ mode, onSelect, onClose }: Readonly<ModeGalleryProps>) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // Moves focus in, traps Tab, handles Escape, and restores focus on close.
+  useFocusTrap(rootRef, true, onClose, '.gallery-card.active, .gallery-card');
 
   return (
     <motion.div
+      ref={rootRef}
       className="gallery"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -38,7 +38,7 @@ export default function ModeGallery({ mode, onSelect, onClose }: Readonly<ModeGa
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Choose a mode"
+      aria-labelledby="gallery-title"
     >
       <motion.div
         className="gallery-panel glass"
@@ -50,8 +50,8 @@ export default function ModeGallery({ mode, onSelect, onClose }: Readonly<ModeGa
       >
         <header className="gallery-head">
           <div>
-            <h2 className="gallery-title">Choose your <em>lens</em></h2>
-            <p className="gallery-sub">Twelve ways to explore Earth — pick one to begin.</p>
+            <h2 className="gallery-title" id="gallery-title">Choose your <em>lens</em></h2>
+            <p className="gallery-sub">{MODE_LIST.length} ways to explore Earth — pick one to begin.</p>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="Close" type="button">
             <X size={18} strokeWidth={2} />

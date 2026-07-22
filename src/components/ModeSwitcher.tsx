@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Sun, Moon, LayoutGrid } from 'lucide-react';
+import { Sun, Moon, LayoutGrid, Search } from 'lucide-react';
 import type { Mode } from '../types';
 import { MODE_META, MODE_GROUPS } from '../modes';
 import { useTheme } from '../theme';
@@ -10,9 +10,10 @@ interface ModeSwitcherProps {
   mode: Mode;
   onChange: (m: Mode) => void;
   onOpenGallery: () => void;
+  onOpenSearch: () => void;
 }
 
-export default function ModeSwitcher({ mode, onChange, onOpenGallery }: Readonly<ModeSwitcherProps>) {
+export default function ModeSwitcher({ mode, onChange, onOpenGallery, onOpenSearch }: Readonly<ModeSwitcherProps>) {
   const { theme, toggle } = useTheme();
   // Narrow screens (and small desktop windows): the full dock overflows, so
   // collapse to a compact launcher that opens the full-screen gallery.
@@ -55,6 +56,16 @@ export default function ModeSwitcher({ mode, onChange, onOpenGallery }: Readonly
 
           <button
             className="icon-btn dock-theme"
+            onClick={onOpenSearch}
+            title="Search modes and places"
+            aria-label="Search modes and places"
+            type="button"
+          >
+            <Search size={16} strokeWidth={2} />
+          </button>
+
+          <button
+            className="icon-btn dock-theme"
             onClick={toggle}
             title={theme === 'dark' ? 'Switch to light' : 'Switch to dark'}
             aria-label="Toggle theme"
@@ -87,13 +98,16 @@ export default function ModeSwitcher({ mode, onChange, onOpenGallery }: Readonly
 
         <span className="dock-divider" aria-hidden="true" />
 
-        <div className="dock-tabs" role="tablist" aria-label="Mode categories">
+        {/* Filters, not tabs: they narrow the list beside them rather than swapping
+            a panel, and the buttons below are a single-select set. Using
+            role="tab" here (without aria-controls or a labelled panel) told
+            assistive tech a story the markup didn't back up. */}
+        <div className="dock-tabs" role="group" aria-label="Mode categories">
           {MODE_GROUPS.map((g, i) => (
             <button
               key={g.label}
               type="button"
-              role="tab"
-              aria-selected={activeGroup === i}
+              aria-pressed={activeGroup === i}
               className={`dock-tab${activeGroup === i ? ' active' : ''}`}
               onClick={() => setActiveGroup(i)}
             >
@@ -104,7 +118,7 @@ export default function ModeSwitcher({ mode, onChange, onOpenGallery }: Readonly
 
         <span className="dock-divider" aria-hidden="true" />
 
-        <div className="dock-modes" role="tabpanel">
+        <div className="dock-modes" role="group" aria-label={`${group.label} modes`}>
           <AnimatePresence mode="popLayout">
             {group.modes.map(id => {
               const m = MODE_META[id];
@@ -122,7 +136,7 @@ export default function ModeSwitcher({ mode, onChange, onOpenGallery }: Readonly
                   transition={{ type: 'spring', stiffness: 400, damping: 28 }}
                   className={`dock-mode${active ? ' active' : ''}`}
                   onClick={() => onChange(id)}
-                  aria-pressed={active}
+                  aria-current={active ? 'true' : undefined}
                   aria-label={m.label}
                   title={`${m.label} — ${m.blurb}`}
                 >
@@ -135,6 +149,16 @@ export default function ModeSwitcher({ mode, onChange, onOpenGallery }: Readonly
         </div>
 
         <span className="dock-divider" aria-hidden="true" />
+
+        <button
+          className="icon-btn dock-search"
+          onClick={onOpenSearch}
+          title="Search modes and places (⌘K)"
+          aria-label="Search modes and places"
+          type="button"
+        >
+          <Search size={16} strokeWidth={2} />
+        </button>
 
         <button
           className="icon-btn dock-theme"

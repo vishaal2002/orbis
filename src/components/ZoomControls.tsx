@@ -20,6 +20,7 @@ export default function ZoomControls({ globe, onLocate, locating }: Readonly<Zoo
     >
       <motion.button
         className="zoom-btn"
+        type="button"
         aria-label="Zoom in"
         title="Zoom in"
         onClick={() => globe.current?.zoomIn()}
@@ -31,6 +32,7 @@ export default function ZoomControls({ globe, onLocate, locating }: Readonly<Zoo
       <span className="zoom-div" />
       <motion.button
         className="zoom-btn"
+        type="button"
         aria-label="Zoom out"
         title="Zoom out"
         onClick={() => globe.current?.zoomOut()}
@@ -42,7 +44,9 @@ export default function ZoomControls({ globe, onLocate, locating }: Readonly<Zoo
       <span className="zoom-div" />
       <motion.button
         className="zoom-btn zoom-locate"
-        aria-label="Fly to my location"
+        type="button"
+        aria-label={locating ? 'Locating your position…' : 'Fly to my location'}
+        aria-busy={locating}
         title="My location"
         onClick={onLocate}
         disabled={locating}

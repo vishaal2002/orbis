@@ -12,22 +12,34 @@ interface MapViewProps {
   onExit: () => void;
 }
 
-// Esri World Imagery (satellite) + reference labels — no API key required.
+// Satellite basemap.
+//
+// The default below points at Esri's public World Imagery endpoint, which is
+// fine for local development but is NOT licensed for unauthenticated use by a
+// public product. Before launch, set VITE_SATELLITE_TILES (and its attribution)
+// to a provider you hold a key for — MapTiler, Mapbox, or self-hosted PMTiles.
+const SATELLITE_TILES =
+  import.meta.env.VITE_SATELLITE_TILES ||
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const SATELLITE_ATTRIBUTION =
+  import.meta.env.VITE_SATELLITE_ATTRIBUTION || 'Imagery © Esri, Maxar, Earthstar Geographics';
+const LABEL_TILES =
+  import.meta.env.VITE_LABEL_TILES ||
+  'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
+
 const STYLE: maplibregl.StyleSpecification = {
   version: 8,
   sources: {
     satellite: {
       type: 'raster',
-      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+      tiles: [SATELLITE_TILES],
       tileSize: 256,
-      attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
+      attribution: SATELLITE_ATTRIBUTION,
       maxzoom: 19,
     },
     places: {
       type: 'raster',
-      tiles: [
-        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
-      ],
+      tiles: [LABEL_TILES],
       tileSize: 256,
       maxzoom: 19,
     },
@@ -75,16 +87,29 @@ export default function MapView({ center, theme, onExit }: Readonly<MapViewProps
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // name the place so the satellite view has context (continuity with the globe)
+  // name the place so the satellite view has context (continuity with the globe).
+  // A failed lookup just leaves the label off — the imagery still stands alone.
   useEffect(() => {
+    const controller = new AbortController();
     let active = true;
-    reverseGeocode(center.lat, center.lng).then(p => {
-      if (active && p) setPlace(p.label);
-    });
+    reverseGeocode(center.lat, center.lng, controller.signal).then(
+      p => { if (active && p) setPlace(p.label); },
+      () => { /* no label; not worth interrupting the view for */ },
+    );
     return () => {
       active = false;
+      controller.abort();
     };
   }, [center.lat, center.lng]);
+
+  // Escape leaves the fullscreen map, matching every other overlay in the app.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onExit();
+    };
+    globalThis.addEventListener('keydown', onKey);
+    return () => globalThis.removeEventListener('keydown', onKey);
+  }, [onExit]);
 
   return (
     <motion.div

@@ -2,24 +2,81 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Ccircle cx='12' cy='12' r='5' stroke='%235eb8ff' stroke-width='1.5'/%3E%3Cellipse cx='12' cy='12' rx='10.4' ry='4.3' stroke='%235eb8ff' stroke-width='1.5' opacity='0.65' transform='rotate(-30 12 12)'/%3E%3Ccircle cx='3.6' cy='9' r='1.6' fill='%2300e5ff'/%3E%3C/svg%3E" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <!-- Speed up first paint: warm up connections to texture, font & data hosts -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="preconnect" href="https://raw.githubusercontent.com" crossorigin />
-    <link rel="preconnect" href="https://unpkg.com" crossorigin />
+
+    <!-- Resolve the theme before first paint. Applied in an effect it produces a
+         flash of the wrong theme; and we deliberately do NOT persist a value the
+         user never chose, so the OS preference keeps winning until they pick. -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('earthlens-theme');
+          var theme =
+            saved === 'light' || saved === 'dark'
+              ? saved
+              : window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark';
+          var root = document.documentElement;
+          root.setAttribute('data-theme', theme);
+          root.style.colorScheme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.content = theme === 'light' ? '#f2f6fb' : '#030508';
+        } catch (e) {}
+      })();
+    </script>
+
+    <!-- Fonts are self-hosted and same-origin; preload the two faces used above the fold -->
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/instrument-sans-latin.woff2" crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/jetbrains-mono-latin.woff2" crossorigin />
+    <!-- The colour map is the only texture on the critical path -->
+    <link rel="preload" as="image" href="/textures/earth-color.jpg" />
+
+    <!-- Warm up connections to the live-data hosts we call after first paint -->
     <link rel="dns-prefetch" href="https://api.open-meteo.com" />
     <link rel="dns-prefetch" href="https://api.worldbank.org" />
     <link rel="dns-prefetch" href="https://api.wheretheiss.at" />
     <link rel="dns-prefetch" href="https://api.bigdatacloud.net" />
-    <link rel="dns-prefetch" href="https://api-bdc.io" />
-    <meta name="description" content="Orbis — One planet. Infinite perspectives. Explore Earth in 3D with live day/night, visa maps, climate twins, and more." />
-    <meta name="theme-color" content="#030508" />
+
     <title>Orbis · Interactive 3D Earth</title>
+    <meta
+      name="description"
+      content="Orbis — One planet. Infinite perspectives. Explore Earth in 3D: dig through the planet, see the true size of countries, watch day turn to night, and more."
+    />
+    <meta name="theme-color" content="#030508" />
+
+    <!-- Social cards -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Orbis" />
+    <meta property="og:title" content="Orbis · Interactive 3D Earth" />
+    <meta
+      property="og:description"
+      content="One planet. Infinite perspectives. Dig through the planet, reveal the true size of countries, and watch the sun move in real time."
+    />
+    <meta property="og:image" content="/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="A 3D globe rendered against deep space, with a beam cut through the planet." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Orbis · Interactive 3D Earth" />
+    <meta
+      name="twitter:description"
+      content="One planet. Infinite perspectives. Dig through the planet, reveal the true size of countries, and watch the sun move in real time."
+    />
+    <meta name="twitter:image" content="/og.png" />
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <div style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 15vh auto; padding: 0 1.5rem; color: #e8edf2; text-align: center">
+        <h1 style="font-size: 1.35rem; margin-bottom: 0.75rem">Orbis needs JavaScript</h1>
+        <p style="line-height: 1.6; color: #9aa7b4">
+          This is an interactive 3D globe, so it can't render without JavaScript. Enable it and reload to explore.
+        </p>
+      </div>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

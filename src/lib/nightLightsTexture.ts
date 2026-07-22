@@ -6,8 +6,9 @@ import type { City } from '../types';
 const W = 2048;
 const H = 1024;
 
-/** NASA-style city lights base (three-globe / Visible Earth derivative). */
-export const NIGHT_LIGHTS_BASE_URL = '//unpkg.com/three-globe/example/img/earth-night.jpg';
+/** NASA-style city lights base (three-globe / Visible Earth derivative).
+ *  Self-hosted: unpkg is not a production CDN and taints the canvas offline. */
+export const NIGHT_LIGHTS_BASE_URL = '/textures/earth-night.jpg';
 
 function latLngToXY(lat: number, lng: number): { x: number; y: number } {
   return {

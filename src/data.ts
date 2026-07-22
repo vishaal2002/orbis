@@ -119,9 +119,23 @@ export function mercatorAreaFactor(lat: number): number {
   return mercatorLinearFactor(lat) ** 2;
 }
 
-/** Closest reference regions by area (most comparable first). */
-export function getScaleComparisons(areaKm2: number, count = 4): ScaleComparison[] {
-  return REFERENCE_AREAS.map(r => ({ name: r.name, ratio: areaKm2 / r.areaKm2 }))
+// Reference names vs GeoJSON ADMIN names differ for a few regions — normalise
+// both sides so "USA" and "United States of America" count as the same place.
+const REGION_ALIASES: Record<string, string> = {
+  'united states of america': 'usa',
+  'united states': 'usa',
+};
+function normalizeRegionName(name: string): string {
+  const n = name.trim().toLowerCase();
+  return REGION_ALIASES[n] ?? n;
+}
+
+/** Closest reference regions by area (most comparable first). Never suggests
+ *  `excludeName` itself — comparing a country with itself is meaningless. */
+export function getScaleComparisons(areaKm2: number, count = 4, excludeName?: string): ScaleComparison[] {
+  const skip = excludeName ? normalizeRegionName(excludeName) : null;
+  return REFERENCE_AREAS.filter(r => normalizeRegionName(r.name) !== skip)
+    .map(r => ({ name: r.name, ratio: areaKm2 / r.areaKm2 }))
     .sort((a, b) => Math.abs(Math.log(a.ratio)) - Math.abs(Math.log(b.ratio)))
     .slice(0, count);
 }
@@ -579,34 +593,45 @@ export function weatherCodeInfo(code: number): { label: string; emoji: string } 
   return { label: 'Unknown', emoji: '🌡' };
 }
 
-export async function fetchWeather(lat: number, lng: number): Promise<WeatherInfo | null> {
-  try {
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code`;
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const d = (await res.json()) as {
-      current?: {
-        temperature_2m?: number;
-        relative_humidity_2m?: number;
-        wind_speed_10m?: number;
-        weather_code?: number;
-      };
+/**
+ * Fetch JSON, throwing on transport or HTTP failure.
+ *
+ * Callers must be able to tell "the service said there is nothing here" (a
+ * value) from "we never reached the service" (a throw). Swallowing the latter
+ * into `null` is how the dig panel came to report "Open ocean" while offline.
+ */
+async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`${new URL(url).host} responded ${res.status}`);
+  return (await res.json()) as T;
+}
+
+export async function fetchWeather(
+  lat: number,
+  lng: number,
+  signal?: AbortSignal,
+): Promise<WeatherInfo | null> {
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code`;
+  const d = await getJson<{
+    current?: {
+      temperature_2m?: number;
+      relative_humidity_2m?: number;
+      wind_speed_10m?: number;
+      weather_code?: number;
     };
-    const c = d.current;
-    if (!c || typeof c.temperature_2m !== 'number') return null;
-    const code = c.weather_code ?? 0;
-    const info = weatherCodeInfo(code);
-    return {
-      tempC: c.temperature_2m,
-      windKmh: c.wind_speed_10m ?? 0,
-      humidity: c.relative_humidity_2m ?? 0,
-      code,
-      label: info.label,
-      emoji: info.emoji,
-    };
-  } catch {
-    return null;
-  }
+  }>(url, signal);
+  const c = d.current;
+  if (!c || typeof c.temperature_2m !== 'number') return null; // genuinely no reading
+  const code = c.weather_code ?? 0;
+  const info = weatherCodeInfo(code);
+  return {
+    tempC: c.temperature_2m,
+    windKmh: c.wind_speed_10m ?? 0,
+    humidity: c.relative_humidity_2m ?? 0,
+    code,
+    label: info.label,
+    emoji: info.emoji,
+  };
 }
 
 /** Rough UTC offset from longitude when no nearby city is available. */
@@ -627,25 +652,25 @@ export interface PlaceInfo {
   countryCode: string;
 }
 
-export async function reverseGeocode(lat: number, lng: number): Promise<PlaceInfo | null> {
-  try {
-    const url = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lng}&localityLanguage=en`;
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const d = (await res.json()) as Record<string, unknown>;
-    const city = String((d.city as string) || (d.locality as string) || '').trim();
-    const region = String((d.principalSubdivision as string) || '').trim();
-    const country = String((d.countryName as string) || '').trim();
-    const countryCode = String((d.countryCode as string) || '').trim();
-    if (!city && !region && !country) return null; // open ocean / no data
-    const seen = new Set<string>();
-    const label = [city, region, country]
-      .filter(p => p && !seen.has(p) && seen.add(p))
-      .join(', ');
-    return { label, city, region, country, countryCode };
-  } catch {
-    return null;
-  }
+/** Resolves coordinates to a place. `null` means the service answered and there
+ *  is genuinely nothing there (open ocean). A network/HTTP failure throws. */
+export async function reverseGeocode(
+  lat: number,
+  lng: number,
+  signal?: AbortSignal,
+): Promise<PlaceInfo | null> {
+  const url = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lng}&localityLanguage=en`;
+  const d = await getJson<Record<string, unknown>>(url, signal);
+  const city = String((d.city as string) || (d.locality as string) || '').trim();
+  const region = String((d.principalSubdivision as string) || '').trim();
+  const country = String((d.countryName as string) || '').trim();
+  const countryCode = String((d.countryCode as string) || '').trim();
+  if (!city && !region && !country) return null; // open ocean / no data
+  const seen = new Set<string>();
+  const label = [city, region, country]
+    .filter(p => p && !seen.has(p) && seen.add(p))
+    .join(', ');
+  return { label, city, region, country, countryCode };
 }
 
 // ───────────────────────────────────────────────────────────────
@@ -659,27 +684,21 @@ export const TIMELINE_INDICATORS = {
 
 export type TimelineIndicator = keyof typeof TIMELINE_INDICATORS;
 
+/** Throws on network/HTTP failure; an empty array means the indicator has no
+ *  published data for this country, which is a real (and different) answer. */
 export async function fetchCountryTimeline(
   iso2: string,
   indicator: string,
+  signal?: AbortSignal,
 ): Promise<TimelinePoint[]> {
-  try {
-    const url = `https://api.worldbank.org/v2/country/${iso2}/indicator/${indicator}?format=json&per_page=100&date=1990:2023`;
-    const res = await fetch(url);
-    if (!res.ok) return [];
-    const data = (await res.json()) as [
-      unknown,
-      { date?: string; value?: number | null }[] | undefined,
-    ];
-    const rows = data[1];
-    if (!Array.isArray(rows)) return [];
-    return rows
-      .filter(r => r.value != null && r.date)
-      .map(r => ({ year: +r.date!, value: r.value! }))
-      .sort((a, b) => a.year - b.year);
-  } catch {
-    return [];
-  }
+  const url = `https://api.worldbank.org/v2/country/${iso2}/indicator/${indicator}?format=json&per_page=100&date=1990:2023`;
+  const data = await getJson<[unknown, { date?: string; value?: number | null }[] | undefined]>(url, signal);
+  const rows = data[1];
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter(r => r.value != null && r.date)
+    .map(r => ({ year: +r.date!, value: r.value! }))
+    .sort((a, b) => a.year - b.year);
 }
 
 // ───────────────────────────────────────────────────────────────
@@ -708,20 +727,22 @@ export const DENSITY_BINS: { max: number; color: string; label: string }[] = [
 // ───────────────────────────────────────────────────────────────
 // LIVE ISS — wheretheiss.at (free, no key, HTTPS, CORS)
 // ───────────────────────────────────────────────────────────────
-export async function fetchISS(): Promise<ISSPosition | null> {
-  try {
-    const res = await fetch('https://api.wheretheiss.at/v1/satellites/25544');
-    if (!res.ok) return null;
-    const d: unknown = await res.json();
-    const o = d as { latitude?: number; longitude?: number; altitude?: number; velocity?: number };
-    if (typeof o.latitude !== 'number' || typeof o.longitude !== 'number') return null;
-    return {
-      lat: o.latitude,
-      lng: o.longitude,
-      altitudeKm: o.altitude ?? 420,
-      velocityKmh: o.velocity ?? 27600,
-    };
-  } catch {
-    return null;
+/** Throws on network/HTTP failure so Space mode can say the tracker is offline
+ *  rather than freezing on a stale position. */
+export async function fetchISS(signal?: AbortSignal): Promise<ISSPosition> {
+  const o = await getJson<{
+    latitude?: number;
+    longitude?: number;
+    altitude?: number;
+    velocity?: number;
+  }>('https://api.wheretheiss.at/v1/satellites/25544', signal);
+  if (typeof o.latitude !== 'number' || typeof o.longitude !== 'number') {
+    throw new Error('ISS tracker returned no position');
   }
+  return {
+    lat: o.latitude,
+    lng: o.longitude,
+    altitudeKm: o.altitude ?? 420,
+    velocityKmh: o.velocity ?? 27600,
+  };
 }
