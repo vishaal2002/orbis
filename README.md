@@ -110,6 +110,13 @@ It's a static SPA — build and host anywhere:
 
 React 19 · Vite · TypeScript · [globe.gl](https://globe.gl) (Three.js) · Framer Motion · MapLibre GL · Turf.js · lucide-react
 
+## ☕ Support
+
+Orbis is free to explore. If you enjoyed it, you can help keep it going.
+
+[![Buy me a coffee](https://img.shields.io/badge/Buy_me_a_coffee-FFCB2E?style=for-the-badge&logo=buymeacoffee&logoColor=2B1B05)](https://buymeacoffee.com/vishaalkarthik)
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-17181C?style=for-the-badge&logo=githubsponsors&logoColor=EA4AAA)](https://github.com/sponsors/vishaal2002)
+
 ---
 
 *Built with zero backend and zero cost.*
